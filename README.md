@@ -76,6 +76,8 @@ The publishing agent found that a valid ZIP had lost the executable bits on orig
 
 ## Release evidence
 
+The release workflow compares existing assets with the verified build before it uploads anything. A retry can complete a missing file. If a published ZIP or checksum differs, prepare a new release tag. The workflow downloads each newly attached file and compares its bytes with the build.
+
 Version **0.1.1**, public alpha. Run `python3 -m unittest discover -s tests -v` for local regression tests. The [verification record](docs/VERIFICATION.md) separates software results, illustrative cases and open research questions. A comparative productivity or model-quality multiplier would require matched live-agent trials.
 
 Original Opsbook code is released under the [MIT licence](LICENSE). The separately fetched pstack distribution retains Lauren Tan's upstream licence and attribution.
