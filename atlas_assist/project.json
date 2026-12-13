@@ -1,0 +1,10 @@
+{
+  "project": "atlas-opsbook",
+  "sources": [
+    "README.md",
+    "docs/ARTIFACT_INTEGRITY.md",
+    "docs/EXECUTION_QUEUE.md",
+    "docs/OPERATING.md"
+  ],
+  "sample_query": "practice cases"
+}
