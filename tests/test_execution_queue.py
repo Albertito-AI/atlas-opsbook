@@ -322,6 +322,68 @@ class ExecutionQueueTests(unittest.TestCase):
             self.assertEqual(self.queue.get(identifier)["state"], "ready")
             self.assertEqual([e["event"] for e in self.queue.events(identifier)], ["enqueued"])
 
+    def test_missing_expiry_events_abort_claim_and_preserve_ready_work(self):
+        self.enqueue("late", outer_deadline_ms=self.now[0] + 1)
+        self.enqueue("live")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("""CREATE TRIGGER suppress_expiry BEFORE INSERT ON events
+                WHEN NEW.event='deadline_expired' BEGIN SELECT RAISE(IGNORE); END""")
+        self.advance(1)
+        with self.assertRaisesRegex(QueueError, "Inconsistent deadline expiry count"):
+            self.queue.claim("worker")
+        for identifier in ("late", "live"):
+            self.assertEqual(self.queue.get(identifier)["state"], "ready")
+            self.assertEqual([e["event"] for e in self.queue.events(identifier)], ["enqueued"])
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("DROP TRIGGER suppress_expiry")
+        self.assertEqual(self.claim()["fence"], 1)
+        self.assertEqual(self.queue.get("late")["state"], "dead")
+        self.assertEqual(self.queue.events("late")[-1]["event"], "deadline_expired")
+
+    def test_readers_see_committed_state_while_a_writer_holds_a_reservation(self):
+        initial = self.enqueue()
+        history = self.queue.events("one")
+        # Reserve the writer slot without committing or taking an exclusive lock.
+        with closing(sqlite3.connect(self.path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE tickets SET state='uncertain' WHERE dispatch_id='one'")
+            writer.execute("DELETE FROM events WHERE dispatch_id='one'")
+            self.assertEqual(self.queue.get("one"), initial)
+            self.assertEqual(self.queue.uncertain(), [])
+            self.assertEqual(self.queue.events("one"), history)
+            writer.rollback()
+        self.assertEqual(self.claim()["fence"], 1)
+
+    def test_history_checks_identity_without_decoding_ticket_snapshots(self):
+        self.enqueue(payload=evidence_at_byte_limit())
+        row = self.claim()
+        self.queue.complete(*self.token(row), evidence_at_byte_limit())
+        with patch.object(self.queue, "_row", side_effect=AssertionError("unused snapshot")):
+            self.assertEqual([e["event"] for e in self.queue.events("one")],
+                             ["enqueued", "claimed", "completed"])
+            with self.assertRaisesRegex(QueueError, "Unknown dispatch ID"):
+                self.queue.events("missing")
+
+    def test_reconciliation_event_uses_the_persisted_evidence_snapshot(self):
+        self.enqueue(effectful=True)
+        row = self.claim()
+        self.queue.begin_effect(*self.token(row))
+        self.queue.fail(*self.token(row), "lost response")
+        evidence = {"observations": ["confirmed"]}
+
+        def change_input_after_validation():
+            # Model an owner reusing a mutable input while waiting for the lock.
+            evidence["observations"].append("later observation")
+            return tuple(self.now)
+
+        with patch.object(self.queue, "clock", change_input_after_validation):
+            self.queue.reconcile("one", expected_fence=row["fence"], decision="applied",
+                                 evidence=evidence, quiescent=True)
+        receipt = self.queue.get("one")["receipt"]
+        self.assertEqual(receipt, {"observations": ["confirmed"]})
+        self.assertNotEqual(receipt, evidence)
+        self.assertEqual(self.queue.events("one")[-1]["details"]["evidence"], receipt)
+
     def test_expiry_after_effect_is_uncertain_and_never_automatically_retried(self):
         self.enqueue(effectful=True)
         first = self.claim()

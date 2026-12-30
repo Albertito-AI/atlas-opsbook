@@ -73,7 +73,7 @@ class Queue:
             raise QueueError("clock must be callable")
 
     @contextmanager
-    def _transaction(self, *, initialize=False):
+    def _transaction(self, *, initialize=False, read_only=False):
         if self.path.is_symlink():
             raise QueueError("Database must not be a symlink")
         if self.path.exists() and not self.path.is_file():
@@ -88,7 +88,12 @@ class Queue:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA synchronous=FULL")
-            connection.execute("BEGIN IMMEDIATE")
+            # An inspection only needs one committed snapshot.
+            if read_only:
+                connection.execute("PRAGMA query_only=ON")
+                connection.execute("BEGIN")
+            else:
+                connection.execute("BEGIN IMMEDIATE")
             if initialize:
                 self._initialize(connection)
             self._validate(connection)
@@ -228,14 +233,13 @@ class Queue:
             SELECT dispatch_id,fence,?,'deadline_expired','{}'
             FROM tickets WHERE state='ready' AND outer_deadline_ms<=?
             ORDER BY available_at_ms,dispatch_id""", (wall, wall)).rowcount
-        if recorded:
-            updated = connection.execute("""
-                UPDATE tickets SET state='dead',error='outer deadline expired'
-                WHERE state='ready' AND outer_deadline_ms<=?""", (wall,)).rowcount
-            if updated != recorded:
-                raise QueueError("Inconsistent deadline expiry count")
-            if changes is not None:
-                changes.extend(self._row(connection, identifier) for identifier in identifiers)
+        updated = connection.execute("""
+            UPDATE tickets SET state='dead',error='outer deadline expired'
+            WHERE state='ready' AND outer_deadline_ms<=?""", (wall,)).rowcount
+        if recorded < 1 or updated != recorded:
+            raise QueueError("Inconsistent deadline expiry count")
+        if changes is not None:
+            changes.extend(self._row(connection, identifier) for identifier in identifiers)
 
     @staticmethod
     def _owned(connection, dispatch_id, owner, fence, wall, elapsed):
@@ -397,24 +401,25 @@ class Queue:
                 receipt=?,error=NULL WHERE dispatch_id=?""", (state, elapsed, encoded, dispatch_id))
             result = self._row(connection, dispatch_id)
             self._event(connection, result, wall, "reconciled", {"decision": decision,
-                         "quiescent": True, "evidence": evidence})
+                         "quiescent": True, "evidence": result["receipt"]})
             return result
 
     def get(self, dispatch_id):
         _identifier(dispatch_id, "dispatch ID")
-        with self._transaction() as connection:
+        with self._transaction(read_only=True) as connection:
             return self._row(connection, dispatch_id)
 
     def uncertain(self):
         """Read all unresolved effects without claiming or reaping work."""
-        with self._transaction() as connection:
+        with self._transaction(read_only=True) as connection:
             identifiers = [row[0] for row in connection.execute(
                 "SELECT dispatch_id FROM tickets WHERE state='uncertain' ORDER BY dispatch_id")]
             return [self._row(connection, identifier) for identifier in identifiers]
 
     def events(self, dispatch_id):
         _identifier(dispatch_id, "dispatch ID")
-        with self._transaction() as connection:
-            self._row(connection, dispatch_id)
+        with self._transaction(read_only=True) as connection:
+            if connection.execute("SELECT 1 FROM tickets WHERE dispatch_id=?", (dispatch_id,)).fetchone() is None:
+                raise QueueError("Unknown dispatch ID")
             return [dict(row, details=json.loads(row["details"])) for row in connection.execute(
                 "SELECT * FROM events WHERE dispatch_id=? ORDER BY sequence", (dispatch_id,))]
