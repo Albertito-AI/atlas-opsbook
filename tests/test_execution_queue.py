@@ -8,6 +8,7 @@ import queue as queue_module
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from execution_queue import Queue, QueueError
 
@@ -229,6 +230,97 @@ class ExecutionQueueTests(unittest.TestCase):
         self.queue.reap()
         self.assertEqual(self.queue.get("one")["state"], "dead")
         self.assertIsNone(self.queue.claim("worker-2"))
+
+    def test_reinitialising_v1_preserves_history_and_claim_order(self):
+        for name, due in (("z", 50), ("b", 40), ("a", 90)):
+            self.enqueue(name, outer_deadline_ms=self.now[0] + due)
+        before = self.queue.events("a")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("DROP INDEX IF EXISTS ready_deadlines")
+            db.execute("DROP INDEX IF EXISTS ticket_history")
+        # Existing clients can open files without the additional indexes.
+        self.assertEqual(self.queue.events("a"), before)
+        for _ in range(2):
+            self.queue.init()
+        with closing(sqlite3.connect(self.path)) as db:
+            names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+            self.assertTrue({"ready_deadlines", "ticket_history"} <= names)
+        self.assertEqual(self.queue.events("a"), before)
+        self.assertEqual(self.claim()["dispatch_id"], "a")
+        self.advance(60)
+        self.assertEqual([r["dispatch_id"] for r in self.queue.reap()], ["b", "z"])
+        self.assertEqual(self.queue.reap(), [])
+        self.assertEqual([e["event"] for e in self.queue.events("a")], ["enqueued", "claimed"])
+
+    def test_recovery_keeps_uncertainty_when_many_waiting_tickets_expire(self):
+        self.enqueue("writer", effectful=True, resource_key="shared")
+        first = self.claim(lease_ms=5)
+        self.queue.begin_effect(*self.token(first))
+        for i in range(64):
+            self.enqueue("late-" + str(i), outer_deadline_ms=self.now[0] + 5)
+        self.enqueue("blocked", resource_key="shared")
+        self.enqueue("blocked-writer", effectful=True)
+        self.enqueue("reader")
+        self.advance(5)
+        reopened = Queue(self.path, clock=lambda: tuple(self.now))
+        reader = reopened.claim("reader-owner")
+        self.assertEqual(reader["dispatch_id"], "reader")
+        self.assertIsNone(reopened.claim("other"))
+        self.assertEqual(reopened.uncertain(), [reopened.get("writer")])
+        self.assertEqual(reopened.reap(), [])
+        with self.assertRaises(QueueError):
+            reopened.complete(*self.token(first), {"outcome": "late"})
+        for i in range(64):
+            late = "late-" + str(i)
+            self.assertEqual(reopened.get(late)["state"], "dead")
+            self.assertEqual([e["event"] for e in reopened.events(late)], ["enqueued", "deadline_expired"])
+        reopened.reconcile("writer", expected_fence=first["fence"], decision="applied",
+                           evidence={"record": "synthetic"}, quiescent=True)
+        self.assertEqual(reopened.claim("new-reader")["dispatch_id"], "blocked")
+        self.assertEqual(reopened.claim("new-writer")["dispatch_id"], "blocked-writer")
+
+    def test_claim_expires_waiting_work_without_loading_discarded_tickets(self):
+        for identifier in ("one", "two"):
+            self.enqueue(identifier, outer_deadline_ms=self.now[0] + 1,
+                         payload=evidence_at_byte_limit())
+        self.advance(1)
+        with patch.object(self.queue, "_row", side_effect=AssertionError("unused snapshot")):
+            self.assertIsNone(self.queue.claim("worker"))
+        self.assertIsNone(self.queue.claim("worker"))
+        for identifier in ("one", "two"):
+            self.assertEqual(self.queue.get(identifier)["state"], "dead")
+            history = self.queue.events(identifier)
+            self.assertEqual([e["event"] for e in history], ["enqueued", "deadline_expired"])
+            self.assertEqual(history[-1]["utc_ms"], self.now[0])
+            self.assertEqual(history[-1]["details"], {})
+
+    def test_reap_returns_full_deadline_snapshots_once_across_reboot(self):
+        self.enqueue("delayed", outer_deadline_ms=self.now[0] + 10)
+        first = self.claim()
+        self.queue.fail(*self.token(first), "later", delay_ms=5)
+        self.enqueue("other", outer_deadline_ms=self.now[0] + 10)
+        self.enqueue("live")
+        self.now[:] = [self.now[0] + 10, 0, "epoch-2"]
+        changed = self.queue.reap()
+        self.assertCountEqual(changed, [self.queue.get(k) for k in ("delayed", "other")])
+        self.assertEqual([r["state"] for r in changed], ["dead", "dead"])
+        self.assertEqual(self.queue.events("delayed")[-1]["fence"], first["fence"])
+        self.assertEqual(self.queue.reap(), [])
+        self.assertEqual(self.claim()["dispatch_id"], "live")
+
+    def test_bulk_expiry_and_audit_evidence_roll_back_together(self):
+        for identifier in ("one", "two"):
+            self.enqueue(identifier, outer_deadline_ms=self.now[0] + 1)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("""CREATE TRIGGER interrupt_expiry BEFORE UPDATE OF state ON tickets
+                WHEN NEW.state='dead' AND NEW.dispatch_id='two'
+                BEGIN SELECT RAISE(IGNORE); END""")
+        self.advance(1)
+        with self.assertRaisesRegex(QueueError, "Inconsistent deadline expiry count"):
+            self.queue.claim("worker")
+        for identifier in ("one", "two"):
+            self.assertEqual(self.queue.get(identifier)["state"], "ready")
+            self.assertEqual([e["event"] for e in self.queue.events(identifier)], ["enqueued"])
 
     def test_expiry_after_effect_is_uncertain_and_never_automatically_retried(self):
         self.enqueue(effectful=True)
