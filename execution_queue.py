@@ -73,7 +73,7 @@ class Queue:
             raise QueueError("clock must be callable")
 
     @contextmanager
-    def _transaction(self, *, initialize=False):
+    def _transaction(self, *, initialize=False, read_only=False):
         if self.path.is_symlink():
             raise QueueError("Database must not be a symlink")
         if self.path.exists() and not self.path.is_file():
@@ -88,7 +88,12 @@ class Queue:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA synchronous=FULL")
-            connection.execute("BEGIN IMMEDIATE")
+            # An inspection only needs one committed snapshot.
+            if read_only:
+                connection.execute("PRAGMA query_only=ON")
+                connection.execute("BEGIN")
+            else:
+                connection.execute("BEGIN IMMEDIATE")
             if initialize:
                 self._initialize(connection)
             self._validate(connection)
@@ -186,16 +191,15 @@ class Queue:
             # Preserve a pending retry's remaining delay across a reboot.
             connection.execute("""UPDATE tickets SET available_at_ms=? + MAX(0,available_at_ms-?)
                 WHERE state='ready'""", (elapsed, meta["last_elapsed_ms"]))
-            recovered = self._expire(connection, wall, elapsed, force=True)
-            if changes is not None:
-                changes.extend(recovered)
+            self._expire(connection, wall, elapsed, force=True, changes=changes)
         connection.execute("UPDATE queue_meta SET last_wall_ms=?,last_elapsed_ms=?,clock_epoch=? WHERE id=1",
                            (wall, elapsed, epoch))
         return wall, elapsed
 
-    def _expire(self, connection, wall, elapsed, *, force=False):
-        changed = []
-        rows = connection.execute("SELECT * FROM tickets WHERE state='leased' ORDER BY dispatch_id").fetchall()
+    def _expire(self, connection, wall, elapsed, *, force=False, changes=None):
+        rows = connection.execute("""SELECT dispatch_id, fence, lease_until_ms, outer_deadline_ms,
+            effect_started, attempts, max_attempts FROM tickets
+            WHERE state='leased' ORDER BY dispatch_id""").fetchall()
         for row in rows:
             if not force and row["lease_until_ms"] > elapsed and row["outer_deadline_ms"] > wall:
                 continue
@@ -207,16 +211,35 @@ class Queue:
                 available_at_ms=?,error=? WHERE dispatch_id=?""",
                                (state, elapsed, "clock epoch changed" if force else "lease or outer deadline expired",
                                 row["dispatch_id"]))
-            updated = self._row(connection, row["dispatch_id"])
-            self._event(connection, updated, wall, "expired", {"state": state, "epoch_changed": force})
-            changed.append(updated)
-        for row in connection.execute("SELECT * FROM tickets WHERE state='ready' AND outer_deadline_ms<=?", (wall,)).fetchall():
-            connection.execute("UPDATE tickets SET state='dead',error='outer deadline expired' WHERE dispatch_id=?",
-                               (row["dispatch_id"],))
-            updated = self._row(connection, row["dispatch_id"])
-            self._event(connection, updated, wall, "deadline_expired", {})
-            changed.append(updated)
-        return changed
+            self._event(connection, row, wall, "expired", {"state": state, "epoch_changed": force})
+            if changes is not None:
+                changes.append(self._row(connection, row["dispatch_id"]))
+
+        # A normal claim should not scan all waiting tickets to discover that
+        # none are overdue. The same transaction owns the probe and the updates.
+        if connection.execute("""
+                SELECT 1 FROM tickets WHERE state='ready' AND outer_deadline_ms<=?
+                LIMIT 1""", (wall,)).fetchone() is None:
+            return
+        # Only reap() needs snapshots. Keep payloads out of Python during implicit
+        # expiry, even when every waiting ticket reaches its deadline at once.
+        if changes is not None:
+            identifiers = [row[0] for row in connection.execute(
+                """SELECT dispatch_id FROM tickets WHERE state='ready' AND outer_deadline_ms<=?
+                   ORDER BY available_at_ms,dispatch_id""", (wall,))]
+        # BEGIN IMMEDIATE keeps the eligible set stable between these statements.
+        recorded = connection.execute("""
+            INSERT INTO events(dispatch_id,fence,utc_ms,event,details)
+            SELECT dispatch_id,fence,?,'deadline_expired','{}'
+            FROM tickets WHERE state='ready' AND outer_deadline_ms<=?
+            ORDER BY available_at_ms,dispatch_id""", (wall, wall)).rowcount
+        updated = connection.execute("""
+            UPDATE tickets SET state='dead',error='outer deadline expired'
+            WHERE state='ready' AND outer_deadline_ms<=?""", (wall,)).rowcount
+        if recorded < 1 or updated != recorded:
+            raise QueueError("Inconsistent deadline expiry count")
+        if changes is not None:
+            changes.extend(self._row(connection, identifier) for identifier in identifiers)
 
     @staticmethod
     def _owned(connection, dispatch_id, owner, fence, wall, elapsed):
@@ -231,6 +254,12 @@ class Queue:
 
     def init(self):
         with self._transaction(initialize=True) as connection:
+            # Also upgrade valid version 1 files on reinitialisation. The queue
+            # remains readable by older clients without a schema migration.
+            connection.execute("""CREATE INDEX IF NOT EXISTS ready_deadlines
+                ON tickets(state,outer_deadline_ms) WHERE state='ready'""")
+            connection.execute("""CREATE INDEX IF NOT EXISTS ticket_history
+                ON events(dispatch_id,sequence)""")
             self._tick(connection)
             return {"schema_version": 1, "max_active": MAX_ACTIVE, "max_effects": MAX_EFFECTS}
 
@@ -350,7 +379,7 @@ class Queue:
         with self._transaction() as connection:
             changed = []
             wall, elapsed = self._tick(connection, changes=changed)
-            changed.extend(self._expire(connection, wall, elapsed))
+            self._expire(connection, wall, elapsed, changes=changed)
             return changed
 
     def reconcile(self, dispatch_id, *, expected_fence, decision, evidence, quiescent):
@@ -372,24 +401,25 @@ class Queue:
                 receipt=?,error=NULL WHERE dispatch_id=?""", (state, elapsed, encoded, dispatch_id))
             result = self._row(connection, dispatch_id)
             self._event(connection, result, wall, "reconciled", {"decision": decision,
-                         "quiescent": True, "evidence": evidence})
+                         "quiescent": True, "evidence": result["receipt"]})
             return result
 
     def get(self, dispatch_id):
         _identifier(dispatch_id, "dispatch ID")
-        with self._transaction() as connection:
+        with self._transaction(read_only=True) as connection:
             return self._row(connection, dispatch_id)
 
     def uncertain(self):
         """Read all unresolved effects without claiming or reaping work."""
-        with self._transaction() as connection:
+        with self._transaction(read_only=True) as connection:
             identifiers = [row[0] for row in connection.execute(
                 "SELECT dispatch_id FROM tickets WHERE state='uncertain' ORDER BY dispatch_id")]
             return [self._row(connection, identifier) for identifier in identifiers]
 
     def events(self, dispatch_id):
         _identifier(dispatch_id, "dispatch ID")
-        with self._transaction() as connection:
-            self._row(connection, dispatch_id)
+        with self._transaction(read_only=True) as connection:
+            if connection.execute("SELECT 1 FROM tickets WHERE dispatch_id=?", (dispatch_id,)).fetchone() is None:
+                raise QueueError("Unknown dispatch ID")
             return [dict(row, details=json.loads(row["details"])) for row in connection.execute(
                 "SELECT * FROM events WHERE dispatch_id=? ORDER BY sequence", (dispatch_id,))]

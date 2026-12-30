@@ -89,7 +89,11 @@ Every mutating operation samples its clock after acquiring the transaction lock.
 
 Tests can inject a callable returning `(utc_ms, elapsed_ms, epoch)`. A non-Linux integration must supply a trusted same-host clock with stable elapsed time and reliable boot/session identity. This is not a client-controlled scheduling timestamp in a distributed system.
 
-Each operation opens its own SQLite connection, uses a short `BEGIN IMMEDIATE` transaction and commits state plus its event together. No external work runs inside that transaction. The `queue_meta`, `tickets` and `events` tables are separate from Opsbook's existing manual database format. Initialisation refuses unrelated or incomplete databases and operations reject an unsupported schema or policy.
+Each operation opens its own SQLite connection. Mutations use a short `BEGIN IMMEDIATE` transaction and commit state and event together. Reconciliation records the same evidence snapshot in the receipt and the audit event. No external work runs inside that transaction.
+
+Inspection calls (`get`, `events` and `uncertain`) use a read transaction without reserving the writer slot. They can return the previous committed state while a writer is preparing an update. Exclusive locks can still delay a read. Each call sees its own snapshot, so use a fenced mutation for decisions that require current ownership. Requesting event history checks ticket identity without loading its payload or receipt.
+
+The `queue_meta`, `tickets` and `events` tables are separate from Opsbook's existing manual database format. Initialisation refuses unrelated or incomplete databases and operations reject an unsupported schema or policy.
 
 SQLite documents that [an immediate transaction can encounter an existing writer](https://www.sqlite.org/lang_transaction.html). Keep the database on a local filesystem shared by processes on the same host, not a mounted network filesystem; see [SQLite's guidance on network use](https://www.sqlite.org/useovernet.html). The implementation uses SQLite's ordinary rollback journal and full synchronous setting. Process-crash tests exercise transaction rollback, not every possible storage-device or power-loss failure.
 
