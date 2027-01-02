@@ -5,15 +5,25 @@ Copyright 2026 Albert Tan Sin Hon. Licensed under MIT.
 """
 
 import copy
+from contextlib import redirect_stderr
+import io
 import json
 import os
+import signal
+import stat
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from decision_context import build_context, check_context
+try:
+    import resource
+except ImportError:
+    resource = None
+
+from decision_context import build_context, check_context, main
 
 
 class DecisionContextTests(unittest.TestCase):
@@ -285,6 +295,79 @@ class DecisionContextTests(unittest.TestCase):
         unresolved = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual(unresolved.returncode, 2, unresolved.stderr)
         self.assertFalse(json.loads(output.read_text(encoding="utf-8"))["ready"])
+
+    @unittest.skipUnless(resource is not None and hasattr(resource, "RLIMIT_FSIZE"),
+                         "File-size resource limits are unavailable")
+    def test_cli_write_failure_preserves_previous_pack_and_cleans_staging(self):
+        script = Path(__file__).resolve().parents[1] / "decision_context.py"
+        self.catalogue([self.decision(1, text="Original decision")])
+        output = self.root / "context.json"
+        command = [sys.executable, str(script), "build", "--root", str(self.root),
+                   "--manifest", str(self.manifest), "--scope", "billing",
+                   "--out", str(output)]
+        built = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        original = output.read_bytes()
+        self.catalogue([self.decision(1, text="Updated decision " * 200)])
+
+        def restrict_file_size():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (256, 256))
+
+        for existing in (True, False):
+            with self.subTest(existing=existing):
+                if not existing:
+                    output.unlink()
+                before = set(self.root.iterdir())
+                failed = subprocess.run(command, capture_output=True, text=True,
+                                        preexec_fn=restrict_file_size, timeout=10)
+                self.assertEqual(failed.returncode, 2, failed.stderr)
+                self.assertEqual(set(self.root.iterdir()), before)
+                if existing:
+                    self.assertEqual(output.read_bytes(), original)
+                else:
+                    self.assertFalse(output.exists())
+
+    def test_cli_replace_failure_preserves_previous_pack_and_removes_staging(self):
+        self.catalogue([self.decision(1)])
+        output = self.root / "context.json"
+        original = b"previous pack"
+        output.write_bytes(original)
+        args = ["build", "--root", str(self.root), "--manifest", str(self.manifest),
+                "--scope", "billing", "--out", str(output)]
+        before = set(self.root.iterdir())
+        with patch("decision_context.os.replace", side_effect=OSError("replace failed")):
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(main(args), 2)
+        self.assertEqual(output.read_bytes(), original)
+        self.assertEqual(set(self.root.iterdir()), before)
+
+    def test_cli_rebuild_replaces_previous_pack_including_unready_result(self):
+        script = Path(__file__).resolve().parents[1] / "decision_context.py"
+        self.catalogue([self.decision(1)])
+        output = self.root / "context.json"
+        command = [sys.executable, str(script), "build", "--root", str(self.root),
+                   "--manifest", str(self.manifest), "--scope", "billing",
+                   "--out", str(output)]
+        first = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        original = output.read_bytes()
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+            output.chmod(0o640)
+        self.catalogue([self.decision(1, text="Updated decision")])
+        second = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertNotEqual(output.read_bytes(), original)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o640)
+        self.assertEqual(check_context(json.loads(output.read_bytes()), self.root)["valid"], True)
+        self.catalogue([self.decision(1, status="unspecified")])
+        unresolved = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(unresolved.returncode, 2, unresolved.stderr)
+        self.assertFalse(json.loads(output.read_bytes())["ready"])
+        self.assertEqual({p.name for p in self.root.iterdir()},
+                         {"decisions.json", "docs", "context.json"})
 
     def test_cli_output_cannot_overwrite_a_source_through_a_hard_link(self):
         script = Path(__file__).resolve().parents[1] / "decision_context.py"

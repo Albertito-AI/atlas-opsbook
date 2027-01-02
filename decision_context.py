@@ -3,10 +3,12 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
 import sys
+import tempfile
 
 CATALOGUE = "atlas.decision.catalogue.v1"
 BUNDLE = "atlas.decision.context.v1"
@@ -212,6 +214,27 @@ def check_context(bundle, root):
     return {"valid": True, "selected": len(current["selected"]), "scope": current["scopes"]}
 
 
+def write_pack(path, payload):
+    """Stage a complete pack alongside its destination before replacing it."""
+    mode = (stat.S_IMODE(path.stat().st_mode) & 0o777) if path.exists() else None
+    staging = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent,
+                                         prefix=".context-", suffix=".tmp",
+                                         delete=False) as handle:
+            staging = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            staging.chmod(mode)
+        os.replace(staging, path)
+        staging = None
+    finally:
+        if staging is not None:
+            staging.unlink(missing_ok=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -243,7 +266,7 @@ def main(argv=None):
         payload = (json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         if len(payload) > BUNDLE_LIMIT:
             raise ValueError("Serialized context exceeds 64 MiB bundle limit")
-        args.out.write_bytes(payload)
+        write_pack(args.out, payload)
         print(json.dumps({"ready": result["ready"], "selected": len(result["selected"]),
                           "selected_bytes": result["selected_bytes"], "output": str(args.out)}))
         return 0 if result["ready"] else 2

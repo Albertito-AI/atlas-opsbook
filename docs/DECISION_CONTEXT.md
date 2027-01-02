@@ -82,7 +82,7 @@ Repeat `--scope` to select several areas. The default budget is 24,000 UTF-8 byt
 | Pack built with a relevant unspecified decision | `2`, with the unready pack still written for review |
 | Invalid catalogue, stale pack, excessive budget, unsafe path or other validation error | `2`, with a diagnostic on standard error |
 
-A failed validation does not write a new pack. If an older output file already exists, that file remains; callers must check the command's exit status and run `check` before using a pack. The CLI prints a small JSON summary on success. The complete selected text and omitted-entry reasons are in the output file.
+A failed validation does not write a new pack. The CLI stages and flushes the complete pack in the output directory before atomically replacing the output file. A failed write or replacement leaves an older output file unchanged, and a handled failure removes the staging file. An interrupted process may leave a staging file; this is not a guarantee of durability across power loss. New packs use the temporary file's private permissions on POSIX, while replacements retain the existing file's ordinary permission bits. Replacement creates a new file identity and does not promise preservation of other inode metadata. Callers must check the command's exit status and run `check` before using a pack. The CLI prints a small JSON summary on success. The complete selected text and omitted-entry reasons are in the output file.
 
 Python callers can use:
 
